@@ -2,6 +2,16 @@
 
 A practical, local-first personal expense tracker written in Python. Record spending, see monthly totals, set a monthly budget, remove entries, and export a month's expenses as CSV.
 
+## Screenshots
+
+### Desktop
+
+![Everyday Expense Tracker desktop view](https://github.com/user-attachments/assets/a7b94df6-c498-403f-8887-e915de62fbb0)
+
+### Mobile
+
+![Everyday Expense Tracker mobile view](https://github.com/user-attachments/assets/d595e294-6175-46e1-8747-a76077c90d17)
+
 ## Requirements
 
 - Python 3.10 or newer
