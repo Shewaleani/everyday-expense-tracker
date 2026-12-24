@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+expenses.sqlite3
+expenses.sqlite3-shm
+expenses.sqlite3-wal
+.venv/
+venv/
