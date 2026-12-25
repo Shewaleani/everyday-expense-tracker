@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import base64
 import csv
+import hmac
 import html
 import io
 import os
@@ -11,16 +13,18 @@ import re
 import sqlite3
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http import HTTPStatus
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode
+from wsgiref.simple_server import make_server
 
 
 ROOT = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("EXPENSE_TRACKER_DB", ROOT / "expenses.sqlite3"))
 CURRENCY = os.environ.get("EXPENSE_TRACKER_CURRENCY", "INR").upper()
-HOST = "127.0.0.1"
+HOST = os.environ.get("EXPENSE_TRACKER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
+AUTH_PASSWORD = os.environ.get("EXPENSE_TRACKER_PASSWORD", "")
 CATEGORIES = (
     "Food",
     "Transport",
@@ -86,6 +90,19 @@ def valid_month(value: str) -> str:
 
 def escape(value: object) -> str:
     return html.escape(str(value), quote=True)
+
+
+def is_authorized(header: str, password: str) -> bool:
+    if not password:
+        return True
+    scheme, separator, credentials = header.partition(" ")
+    if not separator or scheme.lower() != "basic":
+        return False
+    try:
+        decoded = base64.b64decode(credentials, validate=True)
+    except ValueError:
+        return False
+    return hmac.compare_digest(decoded, b"expense:" + password.encode("utf-8"))
 
 
 def page(month: str, message: str = "", error: bool = False) -> str:
@@ -226,49 +243,66 @@ def page(month: str, message: str = "", error: bool = False) -> str:
     </table></div>
     <a class="button export" href="/export?month={escape(month)}">Download CSV for {escape(month)}</a>
   </section>
-  <footer>Data stays on this device in a local SQLite database. Currency: {escape(CURRENCY)}.</footer>
+  <footer>Data is stored in this app's SQLite database. Currency: {escape(CURRENCY)}.</footer>
 </main>
 </body>
 </html>"""
 
 
-class ExpenseHandler(BaseHTTPRequestHandler):
-    def respond(self, status: int, body: str, content_type: str = "text/html; charset=utf-8") -> None:
-        encoded = body.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(encoded)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
-        self.end_headers()
-        self.wfile.write(encoded)
+def respond(start_response, status: int, body: str | bytes, content_type: str = "text/html; charset=utf-8", headers: tuple[tuple[str, str], ...] = ()):
+    encoded = body.encode("utf-8") if isinstance(body, str) else body
+    response_headers = [
+        ("Content-Type", content_type),
+        ("Content-Length", str(len(encoded))),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
+        *headers,
+    ]
+    start_response(f"{status} {HTTPStatus(status).phrase}", response_headers)
+    return [encoded]
 
-    def redirect(self, month: str, message: str = "", error: bool = False) -> None:
-        query = {"month": month}
-        if message:
-            query["message"] = message
-        if error:
-            query["error"] = "1"
-        self.send_response(303)
-        self.send_header("Location", "/?" + urlencode(query))
-        self.end_headers()
 
-    def do_GET(self) -> None:
-        parsed = urlparse(self.path)
-        query = parse_qs(parsed.query)
+def redirect(start_response, month: str, message: str = "", error: bool = False):
+    query = {"month": month}
+    if message:
+        query["message"] = message
+    if error:
+        query["error"] = "1"
+    return respond(start_response, 303, b"", headers=(("Location", "/?" + urlencode(query)),))
+
+
+def application(environ, start_response):
+    if not AUTH_PASSWORD and __name__ != "__main__":
+        return respond(
+            start_response,
+            503,
+            "<h1>Hosting setup required</h1><p>Set EXPENSE_TRACKER_PASSWORD in the host configuration.</p>",
+        )
+    if not is_authorized(environ.get("HTTP_AUTHORIZATION", ""), AUTH_PASSWORD):
+        return respond(
+            start_response,
+            401,
+            b"",
+            headers=(("WWW-Authenticate", 'Basic realm="Everyday Expense Tracker"'),),
+        )
+
+    method = environ.get("REQUEST_METHOD", "GET")
+    path = environ.get("PATH_INFO", "/")
+    if method == "GET":
+        query = parse_qs(environ.get("QUERY_STRING", ""))
         month = query.get("month", [date.today().strftime("%Y-%m")])[0]
         try:
             month = valid_month(month)
         except ValueError as exc:
-            self.respond(400, f"<h1>Bad request</h1><p>{escape(exc)}</p>")
-            return
+            return respond(start_response, 400, f"<h1>Bad request</h1><p>{escape(exc)}</p>")
 
-        if parsed.path == "/":
-            self.respond(
+        if path == "/":
+            return respond(
+                start_response,
                 200,
                 page(month, query.get("message", [""])[0], query.get("error", [""])[0] == "1"),
             )
-        elif parsed.path == "/export":
+        if path == "/export":
             with connect() as db:
                 expenses = db.execute(
                     """SELECT spent_on, description, category, amount_cents
@@ -283,70 +317,74 @@ class ExpenseHandler(BaseHTTPRequestHandler):
                 writer.writerow(
                     [row["spent_on"], row["description"], row["category"], f'{row["amount_cents"] / 100:.2f}']
                 )
-            data = output.getvalue().encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/csv; charset=utf-8")
-            self.send_header("Content-Disposition", f'attachment; filename="expenses-{month}.csv"')
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(data)
-        else:
-            self.respond(404, "<h1>Not found</h1>")
+            return respond(
+                start_response,
+                200,
+                output.getvalue().encode("utf-8"),
+                "text/csv; charset=utf-8",
+                (("Content-Disposition", f'attachment; filename="expenses-{month}.csv"'),),
+            )
+        return respond(start_response, 404, "<h1>Not found</h1>")
 
-    def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", "0"))
-        if length > 16_384:
-            self.respond(413, "<h1>Request too large</h1>")
-            return
-        fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
-        get = lambda key: fields.get(key, [""])[0].strip()
-        try:
-            month = valid_month(get("month") or date.today().strftime("%Y-%m"))
-            if self.path == "/add":
-                description = get("description")
-                category = get("category")
-                spent_on = date.fromisoformat(get("spent_on"))
-                if not description or len(description) > 100:
-                    raise ValueError("Description must be between 1 and 100 characters.")
-                if category not in CATEGORIES:
-                    raise ValueError("Choose one of the listed categories.")
-                if spent_on > date.today():
-                    raise ValueError("Expense date cannot be in the future.")
-                cents = parse_amount(get("amount"))
-                with connect() as db:
-                    db.execute(
-                        """INSERT INTO expenses (spent_on, description, category, amount_cents)
-                           VALUES (?, ?, ?, ?)""",
-                        (spent_on.isoformat(), description, category, cents),
-                    )
-                self.redirect(spent_on.strftime("%Y-%m"), "Expense added.")
-            elif self.path == "/budget":
-                cents = parse_amount(get("amount"))
-                with connect() as db:
-                    db.execute(
-                        """INSERT INTO monthly_budgets (month, amount_cents) VALUES (?, ?)
-                           ON CONFLICT(month) DO UPDATE SET amount_cents = excluded.amount_cents""",
-                        (month, cents),
-                    )
-                self.redirect(month, "Monthly budget saved.")
-            elif self.path == "/delete":
-                expense_id = int(get("id"))
-                with connect() as db:
-                    db.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
-                self.redirect(month, "Expense deleted.")
-            else:
-                self.respond(404, "<h1>Not found</h1>")
-        except (ValueError, sqlite3.Error) as exc:
-            self.redirect(month if "month" in locals() else date.today().strftime("%Y-%m"), str(exc), True)
-
-    def log_message(self, format: str, *args: object) -> None:
-        print(f"{self.address_string()} - {format % args}")
+    if method != "POST":
+        return respond(start_response, 405, "<h1>Method not allowed</h1>", headers=(("Allow", "GET, POST"),))
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or "0")
+    except ValueError:
+        return respond(start_response, 400, "<h1>Bad request</h1>")
+    if length < 0:
+        return respond(start_response, 400, "<h1>Bad request</h1>")
+    if length > 16_384:
+        return respond(start_response, 413, "<h1>Request too large</h1>")
+    try:
+        fields = parse_qs(environ["wsgi.input"].read(length).decode("utf-8"), keep_blank_values=True)
+    except UnicodeDecodeError:
+        return respond(start_response, 400, "<h1>Bad request</h1>")
+    get = lambda key: fields.get(key, [""])[0].strip()
+    try:
+        month = valid_month(get("month") or date.today().strftime("%Y-%m"))
+        if path == "/add":
+            description = get("description")
+            category = get("category")
+            spent_on = date.fromisoformat(get("spent_on"))
+            if not description or len(description) > 100:
+                raise ValueError("Description must be between 1 and 100 characters.")
+            if category not in CATEGORIES:
+                raise ValueError("Choose one of the listed categories.")
+            if spent_on > date.today():
+                raise ValueError("Expense date cannot be in the future.")
+            cents = parse_amount(get("amount"))
+            with connect() as db:
+                db.execute(
+                    """INSERT INTO expenses (spent_on, description, category, amount_cents)
+                       VALUES (?, ?, ?, ?)""",
+                    (spent_on.isoformat(), description, category, cents),
+                )
+            return redirect(start_response, spent_on.strftime("%Y-%m"), "Expense added.")
+        if path == "/budget":
+            cents = parse_amount(get("amount"))
+            with connect() as db:
+                db.execute(
+                    """INSERT INTO monthly_budgets (month, amount_cents) VALUES (?, ?)
+                       ON CONFLICT(month) DO UPDATE SET amount_cents = excluded.amount_cents""",
+                    (month, cents),
+                )
+            return redirect(start_response, month, "Monthly budget saved.")
+        if path == "/delete":
+            expense_id = int(get("id"))
+            with connect() as db:
+                db.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
+            return redirect(start_response, month, "Expense deleted.")
+        return respond(start_response, 404, "<h1>Not found</h1>")
+    except (ValueError, sqlite3.Error) as exc:
+        return redirect(start_response, month if "month" in locals() else date.today().strftime("%Y-%m"), str(exc), True)
 
 
 def main() -> None:
+    if HOST not in ("127.0.0.1", "localhost", "::1") and not AUTH_PASSWORD:
+        raise SystemExit("Set EXPENSE_TRACKER_PASSWORD before binding to a non-local address.")
     connect().close()
-    server = ThreadingHTTPServer((HOST, PORT), ExpenseHandler)
+    server = make_server(HOST, PORT, application)
     print(f"Expense tracker running at http://{HOST}:{PORT}")
     print(f"Database: {DATABASE}")
     try:
