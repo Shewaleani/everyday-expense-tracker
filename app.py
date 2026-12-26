@@ -255,6 +255,8 @@ def respond(start_response, status: int, body: str | bytes, content_type: str = 
         ("Content-Type", content_type),
         ("Content-Length", str(len(encoded))),
         ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Cache-Control", "no-store"),
         ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
         *headers,
     ]

@@ -101,6 +101,8 @@ class ExpenseTrackerTests(unittest.TestCase):
         self.assertTrue(unauthenticated_post["status"].startswith("401"))
         self.assertTrue(authenticated_get["status"].startswith("200"))
         self.assertIn("WWW-Authenticate", unauthenticated_get["headers"])
+        self.assertEqual(authenticated_get["headers"]["Referrer-Policy"], "no-referrer")
+        self.assertEqual(authenticated_get["headers"]["Cache-Control"], "no-store")
 
     def test_wsgi_adds_expense_and_exports_csv(self):
         auth = "Basic " + base64.b64encode(b"expense:secret").decode("ascii")
